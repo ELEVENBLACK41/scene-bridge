@@ -123,7 +123,8 @@ def original_template(theme, type_ids, read_theme_image):
         if float(style.get("alpha", 1)) == 0:
             # The SDK draws these event areas using an image over a transparent base.
             image = style.get("image")
-            color = graphic_base_color(read_theme_image(image)) if image else None
+            image_data = read_theme_image(image) if image else None
+            color = graphic_base_color(image_data) if image_data is not None else None
         else:
             color = reference_color(style, floor_rgb)
         if color:

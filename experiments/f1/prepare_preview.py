@@ -76,7 +76,7 @@ def floor_manifest(floor, origin, is_reference):
     }
 
 
-def write_preview(sample, theme_id, theme, read_image, output):
+def write_preview(sample, theme_id, theme, read_image, output, family="mall"):
     from build_glb import build_floors
     from glb_templates import write_template_models
     from palette_templates import make_templates
@@ -86,24 +86,32 @@ def write_preview(sample, theme_id, theme, read_image, output):
     default_index = next((index for index, floor in enumerate(floors) if floor["name"] == "F1"), 0)
     for index, floor in enumerate(floors):
         floor["elevation"] = (index - default_index) * FLOOR_SPACING
-    templates = make_templates(theme, floors, origin, read_image)
+    if family == "civic":
+        from civic_templates import civic_templates
+        templates = civic_templates(floors)
+    else:
+        templates = make_templates(theme, floors, origin, read_image)
     manifest = {
         "mapId": sample["mapId"],
         "themeId": theme_id,
         "defaultFloorId": floors[default_index]["id"],
         "floorSpacing": FLOOR_SPACING,
         "origin": origin,
+        "family": family,
         "model": templates[0]["file"],
         "templates": templates,
         "floors": [floor_manifest(floor, origin, sample["mapId"] == MAP_ID) for floor in floors],
     }
 
-    scene = build_floors(sample["mapId"], origin, floors, include_details=True)
-    write_template_models(scene, templates, output)
+    batches = ([template] for template in templates) if family == "civic" else [templates]
+    for batch in batches:
+        style = batch[0]["id"] if family == "civic" else None
+        scene = build_floors(sample["mapId"], origin, floors, include_details=True, civic_style=style)
+        write_template_models(scene, batch, output)
     (output / "sample.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
     for floor in floors:
         print(f"{floor['name']}: {len(floor['features'])} source features, Y={floor['elevation']} m")
-    print(f"{len(templates)} templates, {len(scene.geometry)} meshes per GLB ({output.resolve()})")
+    print(f"{len(templates)} templates, {len(floors)} floors ({output.resolve()})")
 
 
 def main():
@@ -112,6 +120,7 @@ def main():
     parser.add_argument("--map", type=Path, help="Complete .fmap or indoor map ZIP")
     parser.add_argument("--theme", type=Path, help="FengMap .theme or theme ZIP")
     parser.add_argument("--theme-name", help="Original uploaded theme filename")
+    parser.add_argument("--family", choices=("mall", "civic"), default="mall")
     args = parser.parse_args()
     if bool(args.map) != bool(args.theme):
         parser.error("--map and --theme must be provided together")
@@ -128,7 +137,7 @@ def main():
         write_assets(args.output / "map" / map_id, map_assets)
         write_assets(args.output / "theme" / theme_id, theme_assets)
         try:
-            write_preview(sample, theme_id, theme, theme_assets.__getitem__, args.output)
+            write_preview(sample, theme_id, theme, theme_assets.get, args.output, args.family)
         except ValueError as error:
             parser.exit(2, f"生成 GLB 失败：{error}\n")
     else:
@@ -136,7 +145,7 @@ def main():
         sample = read_building(MAP_ZIP)
         with ZipFile(THEME_ZIP) as archive:
             theme = json.loads(archive.read(f"{THEME_ID}/{THEME_ID}.theme"))
-            write_preview(sample, THEME_ID, theme, lambda name: archive.read(f"{THEME_ID}/{name}"), args.output)
+            write_preview(sample, THEME_ID, theme, lambda name: archive.read(f"{THEME_ID}/{name}"), args.output, args.family)
 
 
 if __name__ == "__main__":

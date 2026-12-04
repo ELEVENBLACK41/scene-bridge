@@ -17,10 +17,12 @@ export async function uploadPreview(request: Request) {
     return errorResponse("地图和主题文件合计最多 128 MB。", 413);
   }
 
+  let family: FormDataEntryValue | null;
   let map: FormDataEntryValue | null;
   let theme: FormDataEntryValue | null;
   try {
     const form = await request.formData();
+    family = form.get("family") ?? "mall";
     map = form.get("map");
     theme = form.get("theme");
   } catch {
@@ -29,6 +31,7 @@ export async function uploadPreview(request: Request) {
   if (!(map instanceof File) || !(theme instanceof File) || !map.size || !theme.size) {
     return errorResponse("请选择地图文件和主题文件。", 400);
   }
+  if (family !== "mall" && family !== "civic") return errorResponse("请选择商场或政企模板组。", 400);
   const mapExt = extname(map.name).toLowerCase();
   const themeExt = extname(theme.name).toLowerCase();
   if (![".fmap", ".zip"].includes(mapExt) || ![".theme", ".zip"].includes(themeExt)) {
@@ -48,7 +51,7 @@ export async function uploadPreview(request: Request) {
       writeFile(themePath, new Uint8Array(await theme.arrayBuffer())),
     ]);
     await runPreviewPython("prepare_preview.py", [
-      output,
+      output, "--family", family,
       "--map", mapPath, "--theme", themePath, "--theme-name", theme.name,
     ]);
     const sample = JSON.parse(await readFile(join(output, "sample.json"), "utf8"));

@@ -72,7 +72,7 @@ def path_edges(path):
     return {tuple(sorted(pair)) for pair in zip(path, path[1:])}
 
 
-def public_corridors(points, graph, slab, solids):
+def public_corridors(points, graph, slab, solids, clearance=1.15):
     walkable = slab.difference(solids)
     boundary = walkable.boundary
     interior = slab.buffer(-1.1)
@@ -85,7 +85,7 @@ def public_corridors(points, graph, slab, solids):
                 continue
             segment = LineString((points[start], points[end]))
             midpoint = segment.interpolate(0.5, normalized=True)
-            if interior.covers(midpoint) and walkable.covers(segment) and boundary.distance(midpoint) >= 1.15:
+            if interior.covers(midpoint) and walkable.covers(segment) and boundary.distance(midpoint) >= clearance:
                 corridors[start].append((end, distance))
                 corridors[end].append((start, distance))
     return corridors
@@ -149,10 +149,10 @@ def corridor_loops(points, corridors, selected, used, center):
             break
 
 
-def circulation_routes(points, graph, entrances, transfers, slab, solids):
+def circulation_routes(points, graph, entrances, transfers, slab, solids, clearance=1.15):
     if not points:
         return []
-    corridors = public_corridors(points, graph, slab, solids)
+    corridors = public_corridors(points, graph, slab, solids, clearance)
     if not corridors:
         return []
 

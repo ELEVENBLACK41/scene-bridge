@@ -1,34 +1,61 @@
 """Build floor-local architectural details using the source feature footprints."""
 
 from collections import defaultdict
-from dataclasses import dataclass
-import re
 from math import atan2, hypot, pi
 
 import numpy as np
 import trimesh
-from shapely import make_valid, union_all
+from shapely import union_all
 from shapely.affinity import translate
 from shapely.geometry import Point, Polygon
 from shapely.ops import nearest_points
 
+from civic_details import CivicFittings, WAITING_NAMES
+from civic_monument import entrance_trim
+from civic_queue import write_queue_displays
+from civic_ribbon import write_entrance_ribbons
+from civic_stairs import uphill_frame, STAIR_MATERIALS, add_escalator, add_walking_flights, local_escalator, write_escalator_flows
+from civic_online import STAFF_MATERIALS, place_online_services
+from civic_route_lights import add_guide_inlay, write_lamp_halos
+from civic_roofs import office_roof_heights
+from civic_exhibition import WALL_MATERIALS, culture_walls, service_station
+from civic_equipment import EQUIPMENT_MATERIALS, civic_appliances
+from civic_lifts import LIFT_MATERIALS, LIFT_TYPES, add_landing, top_badge, write_lift_badges
+from floor_geometry import Frame, footprint, is_entrance, oriented_frame
+from civic_templates import destination_role
 from floor_labels import fit_lettering, lettering_size, write_labels
 from floor_navigation import circulation_routes, navigation_graph
 from palette_templates import is_storefront_accent, linear_rgb
 
 
-ENTRANCES = {200001, 200031}
 STAIRS = {200003, 200005}
 ROOF_FONT_SIZE = 1.15
 ROOF_LINE_GAP = 0.16
 DETAIL_MATERIALS = {
+    **STAIR_MATERIALS,
+    **LIFT_MATERIALS,
+    **EQUIPMENT_MATERIALS,
+    **WALL_MATERIALS,
+    **STAFF_MATERIALS,
+    "Gilt relief": ("#efb852", None),
+    "Exhibit bronze": ("#785745", None),
+    "Window glass": ("#a8d6df", None),
+    "Seat upholstery": ("#385e86", None),
+    "Brushed steel": ("#9ba9ae", None),
+    "Room plaques": ("#234376", None),
+    "Monitor": ("#344757", None),
+    "Workstation screen": ("#c5e7f6", "#587b91"),
+    "Screen header": ("#5c9cca", None),
+    "Keyboard keys": ("#8397a3", None),
     "Bronze frames": ("#4d4136", None),
     "Champagne metal": ("#b8a48c", None),
     "Stone treads": ("#a29687", None),
     "Display glass": ("#e1bd93", "#ffd7ae"),
+    "Entrance fascia": ("#215683", None),
     "Entrance glow": ("#ffd9ad", "#ffcd94"),
     "Storefront lights": ("#f0d7b0", "#f9d7a8"),
     "Portal and handrail lights": ("#eec595", "#ffc577"),
+    "Route guide inlay": ("#aedbff", None),
     "Route lamp rims": ("#a8947b", "#846f52"),
     "Roof edging": ("#c4b6a7", None),
     "Plinth shadows": ("#978776", None),
@@ -38,44 +65,9 @@ DETAIL_MATERIALS = {
 }
 
 
-@dataclass(frozen=True)
-class Frame:
-    x: float
-    z: float
-    dx: float
-    dz: float
-
-    def point(self, x=0, y=0, z=0):
-        return (self.x + x * self.dx - z * self.dz, y, self.z + x * self.dz + z * self.dx)
-
-    def matrix(self):
-        return np.array([[self.dx, 0, -self.dz, self.x], [0, 1, 0, 0],
-                         [self.dz, 0, self.dx, self.z], [0, 0, 0, 1]])
-
-
-def footprint(feature, origin):
-    def local(ring):
-        return [(x - origin[0], origin[1] - y) for x, y in ring]
-
-    polygon = Polygon(local(feature["outer"]), [local(ring) for ring in feature["holes"]])
-    return polygon if polygon.is_valid else make_valid(polygon)
-
-
-def oriented_frame(polygon):
-    rect = polygon.minimum_rotated_rectangle
-    corners = list(rect.exterior.coords)
-    edges = [(x2 - x1, z2 - z1) for (x1, z1), (x2, z2) in zip(corners, corners[1:])]
-    dx, dz = max(edges, key=lambda edge: hypot(*edge))
-    width, depth = hypot(dx, dz), min(hypot(*edge) for edge in edges)
-    if dx < -1e-5 or (abs(dx) < 1e-5 and dz < 0):
-        dx, dz = -dx, -dz
-    center = rect.centroid
-    return Frame(center.x, center.y, dx / width, dz / width), width, depth
-
-
 def feature_role(feature):
     name, type_id = feature["name"] or "", feature["typeId"]
-    if type_id in ENTRANCES or re.fullmatch(r"[0-9零一二三四五六七八九十]+号门", name.strip()):
+    if is_entrance(feature):
         return "entrance"
     if type_id in STAIRS:
         return "stairs"
@@ -85,10 +77,22 @@ def feature_role(feature):
 
 
 class FloorDetails:
-    def __init__(self):
+    def __init__(self, civic_style=None):
+        self.civic_style = civic_style
+        self.civic = bool(civic_style)
+        self.route_radius = 0.12 if self.civic else 0.24
+        self.plinths = {}
         self.meshes = defaultdict(list)
         self.labels = []
         self.route_lights = []
+        self.route_flow = None
+        self.service_displays = []
+        self.queue_displays = []
+        self.entrance_ribbons = []
+        self.exhibitions = {}
+        self.escalator_meshes = {}
+        self.lift_badges = []
+        self.escalator_flows = []
 
     def add(self, role, mesh, frame):
         mesh.apply_transform(frame.matrix())
@@ -121,16 +125,19 @@ class FloorDetails:
                 mesh.invert()
             self.meshes[role].append(mesh)
 
-    def label(self, text, frame, position, size, fascia=False, light_text=False):
+    def label(self, text, frame, position, size, fascia=False, light_text=False, ink=None):
         x, y, z = position
         w, h = size[0] / 2, size[1] / 2
         if fascia:
             corners = [frame.point(x + dx, y + dy, z) for dx, dy in ((-w, -h), (w, -h), (w, h), (-w, h))]
         else:
             corners = [frame.point(x + dx, y, z + dz) for dx, dz in ((-w, h), (w, h), (w, -h), (-w, -h))]
-        self.labels.append((text, corners, fascia or light_text))
+        if ink is None:
+            ink = ("#ffffff" if self.civic else "#f7ead8") if fascia or light_text else "#51453b"
+        self.labels.append((text, corners, ink))
 
-    def write(self, scene, floor_name):
+    def write_meshes(self, scene, floor_name, prefix, extra_metadata):
+        write_escalator_flows(scene, floor_name, prefix, self.escalator_flows, extra_metadata)
         for role, meshes in self.meshes.items():
             color, glow = DETAIL_MATERIALS[role]
             material = trimesh.visual.material.PBRMaterial(
@@ -138,20 +145,56 @@ class FloorDetails:
                 emissiveFactor=linear_rgb(glow) if glow else None,
                 metallicFactor=0, roughnessFactor=0.73,
             )
+            if role == "Gilt relief":
+                material.metallicFactor = 0.36
+                material.roughnessFactor = 0.42
+            elif role == "Window glass":
+                material.baseColorFactor = [153, 205, 220, 78]
+                material.alphaMode = "BLEND"
+                material.roughnessFactor = 0.14
+                material.doubleSided = True
+            elif role in ("Lift steel doors", "Lift steel surround"):
+                material.metallicFactor = 0.28
+                material.roughnessFactor = 0.40
             mesh = trimesh.util.concatenate(meshes)
             if role in {"Bronze frames", "Champagne metal", "Stone treads", "Display glass"}:
                 mesh = trimesh.graph.smooth_shade(mesh, angle=np.radians(32), facet_minarea=None)
             mesh.visual = trimesh.visual.TextureVisuals(material=material)
-            name = f"{floor_name}_{role.replace(' ', '_')}"
+            name = f"{prefix}_{role.replace(' ', '_')}"
             scene.add_geometry(mesh, node_name=name, geom_name=name, parent_node_name=floor_name,
-                               metadata={"kind": "detail", "role": role})
-        write_labels(scene, floor_name, self.labels)
+                               metadata={"kind": "detail", "role": role, **extra_metadata})
+
+    def write(self, scene, floor_name):
+        for wall in self.exhibitions.values():
+            wall.write(scene, floor_name, self)
+        write_entrance_ribbons(scene, floor_name, self.entrance_ribbons)
+        write_queue_displays(scene, floor_name, self.queue_displays)
+        write_lift_badges(scene, floor_name, self.lift_badges, party=self.civic_style == "civic-party")
+        self.write_meshes(scene, floor_name, floor_name, {})
+        for adjacent, (offset, parts) in self.escalator_meshes.items():
+            parts.write_meshes(scene, floor_name, f"{floor_name}_escalator_{adjacent}", {
+                "adjacentEscalatorFloor": adjacent, "adjacentFloorOffset": offset,
+            })
+        write_labels(scene, floor_name, self.labels, civic=self.civic)
+        for display in self.service_displays:
+            display.write(scene, floor_name)
+        if self.route_flow is not None:
+            name = f"{floor_name}_traveling_guide"
+            scene.add_geometry(self.route_flow, node_name=name, geom_name=name, parent_node_name=floor_name,
+                               metadata={"kind": "detail", "role": "route flow", "floor": floor_name})
         if self.route_lights:
+            if self.civic:
+                write_lamp_halos(scene, floor_name, self.route_lights, self.route_radius,
+                                 gold=self.civic_style == "civic-party")
             material = trimesh.visual.material.PBRMaterial(
                 name="Route lamp glow", baseColorFactor=[*linear_rgb("#e6bd8a"), 1],
                 emissiveFactor=linear_rgb("#ffcf8a"), metallicFactor=0, roughnessFactor=0.5,
             )
-            lamp = trimesh.creation.cylinder(0.24, 0.028, sections=16)
+            lamp = trimesh.creation.cylinder(self.route_radius, 0.028, sections=16)
+            if self.civic:
+                # A flush luminous disc has no shaded side wall around the pulse.
+                lamp.update_faces(lamp.face_normals[:, 2] > 0.99)
+                lamp.remove_unreferenced_vertices()
             lamp.apply_transform(trimesh.transformations.rotation_matrix(-pi / 2, [1, 0, 0]))
             lamp.visual = trimesh.visual.TextureVisuals(material=material)
             geometry_name = f"{floor_name}_route_lamp"
@@ -162,16 +205,52 @@ class FloorDetails:
                                    metadata={"kind": "detail", "role": "route lamp", "phase": phase})
 
 
-def add_entrance(details, frame, width, text):
+def add_entrance(details, frame, width, text, civic=False):
     width = min(width, 13)
-    height, frame_width = 3.25, 0.29
-    for direction in (-1, 1):
-        x = direction * (width - frame_width) / 2
-        details.box("Entrance glow", frame, (x, (height - frame_width) / 2, 0), (frame_width, height - frame_width, 0.34))
-    details.box("Entrance glow", frame, (0, height - frame_width / 2, 0), (width, frame_width, 0.34))
-    details.box("Champagne metal", frame, (0, 0.016, 0), (width, 0.028, 0.62))
+    height, post_width = 3.25, 0.29
     label = text or "出入口"
-    details.label(label, frame, (0, 0.032, 0), fit_lettering(label, width * 0.76, 0.52))
+    lines = [label]
+    if civic:
+        label = label.replace("%rn%", " ").strip()
+        lines = [label]
+        if len(label) >= 8 and fit_lettering(label, width * 0.92, 0.42)[1] < 0.30:
+            for ending in ("办公出入口", "疏散出口", "主出入口", "出入口"):
+                if label.endswith(ending) and len(label) > len(ending):
+                    lines = [label[:-len(ending)], ending]
+                    break
+    # A taller lintel gives the wordmark sufficient visual weight at the normal map zoom.
+    header = (0.54 if len(lines) == 1 else 0.86) if civic else post_width
+    for direction in (-1, 1):
+        x = direction * (width - post_width) / 2
+        details.box("Entrance glow", frame, (x, (height - header) / 2, 0),
+                    (post_width, height - header, 0.34))
+    decorated = civic and width >= 2.6 and label in ("办公主出入口", "服务大厅出入口", "主出入口", "出入口")
+    fascia = "Exhibit lacquer" if decorated else "Entrance fascia"
+    details.box(fascia if civic else "Entrance glow", frame,
+                (0, height - header / 2, 0), (width, header, 0.34))
+    details.box("Champagne metal", frame, (0, 0.016, 0), (width, 0.028, 0.62))
+    if decorated:
+        details.box("Gilt stamping", frame, (0, height - header, 0), (width, 0.034, 0.37))
+        entrance_trim(details, frame, width, height, header)
+    elif details.civic_style == "civic-party":
+        details.box("Champagne metal", frame, (0, height - header, 0), (width, 0.034, 0.37))
+    if details.civic_style == "civic-assembly" and width >= 3:
+        # End the capitals below the fascia so the name stays visible from either side.
+        shaft = height - header - 0.15
+        for side in (-1, 1):
+            x = side * (width - post_width) / 2
+            details.cylinder("Stone treads", frame, (x, shaft / 2, 0), 0.22, shaft, sections=16)
+            details.box("Champagne metal", frame, (x, shaft + 0.075, 0), (0.56, 0.15, 0.54))
+    if civic:
+        line_height = header / len(lines)
+        for side in (1, -1):
+            face = Frame(frame.x, frame.z, side * frame.dx, side * frame.dz)
+            for row, line in enumerate(lines):
+                y = height - line_height * (row + 0.5)
+                size = fit_lettering(line, width * 0.92, line_height * 0.79)
+                details.label(line, face, (0, y, 0.18), size, fascia=True)
+    else:
+        details.label(label, frame, (0, 0.032, 0), fit_lettering(label, width * 0.76, 0.52))
 
 
 def add_stairs(details, frame, length, width, top, escalator):
@@ -322,9 +401,11 @@ def add_figure(details, frame, index):
     details.sphere("Warm figures", frame, (0, 1.48, 0), 0.135)
 
 
-def add_circulation(details, routes, slab, solids):
+def add_circulation(details, routes, slab, solids, surfaces=()):
     people = []
     lamp_points = []
+    if details.civic:
+        add_guide_inlay(details, routes, slab.difference(solids), surfaces)
     spacing = 2.65
     for route, phase_distance in routes:
         lamp_count = max(1, round(route.length / spacing))
@@ -339,8 +420,11 @@ def add_circulation(details, routes, slab, solids):
             size = hypot(dx, dz)
             frame = Frame(point.x, point.y, dx / size, dz / size)
             lamp_points.append((point.x, point.y))
-            details.cylinder("Route lamp rims", frame, (0, 0.014, 0), 0.32, 0.025, sections=16)
-            details.route_lights.append((frame.point(y=0.032), round((phase_distance + distance) / spacing) % 12))
+            surface_y = max((height for polygon, height in surfaces if polygon.covers(point)), default=0)
+            if not details.civic:
+                details.cylinder("Route lamp rims", frame, (0, surface_y + 0.014, 0),
+                                 details.route_radius * (4 / 3), 0.025, sections=16)
+            details.route_lights.append((frame.point(y=surface_y + 0.032), round((phase_distance + distance) / spacing) % 12))
             if len(people) < 22 and index % 4 == 1:
                 for offset in (1.6, -1.8):
                     x, _, z = frame.point(z=offset)
@@ -352,38 +436,89 @@ def add_circulation(details, routes, slab, solids):
         add_figure(details, frame, index)
 
 
-def prepare_floor_details(floor, origin):
+def prepare_floor_details(floor, origin, civic_style=None, lift_directions=(), escalators=None):
     features = floor["features"]
     polygons = {id(feature): footprint(feature, origin) for feature in features}
     slab = union_all([polygons[id(feature)] for feature in features if feature["kind"] == "extent"])
     min_x, min_z, max_x, max_z = slab.bounds
     screen_right = (0.31, -1) if max_z - min_z > max_x - min_x else (1, -0.31)
     solids = union_all([polygons[id(feature)] for feature in features
-                        if feature["kind"] == "model" and feature["sourceHeight"] > 0.85 and feature_role(feature) != "stairs"])
+                        if feature["kind"] == "model" and (feature["sourceHeight"] > 0.85 or
+                            (civic_style and feature["typeId"] == 200111 and feature["sourceHeight"] > 0.4) or
+                            (civic_style and feature["typeId"] in (200501, 200502, 200503)))
+                        and feature_role(feature) != "stairs"])
     points, graph, walkways = navigation_graph(floor.get("navigation"), origin)
-    details = FloorDetails()
+    details = FloorDetails(civic_style)
+    if civic_style:
+        details.exhibitions = culture_walls(details, features, polygons, walkways)
+        details.office_roofs = office_roof_heights(features, polygons)
+        walls = union_all([polygons[id(feature)] for feature in features if feature["typeId"] in (300000, 300001)])
+        details.plinths = civic_appliances(details, features, polygons, walkways, walls)
+    fittings = CivicFittings(features, polygons, screen_right, walkways) if civic_style else None
     replacements, entrances, transfers = set(), [], []
     shop_footprints = {}
+    escalator_plans = []
+    mapped_treads = add_walking_flights(details, features, polygons) if civic_style else None
     for feature in features:
         polygon = polygons[id(feature)]
-        if feature["kind"] != "model" or polygon.geom_type != "Polygon" or polygon.area < 0.12:
+        if civic_style and feature["typeId"] == 200003 and polygon.geom_type == "Polygon":
+            run = (escalators or {}).get(feature["id"]) or local_escalator(polygon, feature["sourceHeight"], walkways)
+            parts = details
+            if run.adjacent_floor is not None:
+                if run.adjacent_floor not in details.escalator_meshes:
+                    details.escalator_meshes[run.adjacent_floor] = run.adjacent_offset, FloorDetails(civic_style)
+                _, parts = details.escalator_meshes[run.adjacent_floor]
+            add_escalator(parts, run)
+            escalator_plans.append(run.plan())
+            transfers.append(run.frame.point(x=run.length if run.landing else 0)[::2])
+            replacements.add(feature["id"])
+            continue
+        if (mapped_treads is not None and feature["typeId"] == 200005
+                and len(mapped_treads.query(polygon, predicate="dwithin", distance=0.15))):
+            continue
+        small_seat = civic_style and feature["typeId"] == 200503
+        if feature["kind"] != "model" or polygon.geom_type != "Polygon" or (polygon.area < 0.12 and not small_seat):
+            continue
+        if feature["id"] in details.plinths or feature["id"] in details.exhibitions:
             continue
         role = feature_role(feature)
-        if not role and not feature["name"]:
+        if fittings and feature["typeId"] in LIFT_TYPES:
+            landing = add_landing(details, feature, polygon, walls, walkways, slab, floor["name"], lift_directions)
+            # Read the canopy symbol upright when approaching the landing doors.
+            right = (landing.dx, landing.dz) if landing else screen_right
+            details.lift_badges.append(top_badge(feature, polygon, right))
+            if landing:
+                transfers.append(landing.point(z=0.65)[::2])
+                continue
+        if not role and not feature["name"] and not (fittings and feature["typeId"] in (200501, 200503)):
             continue
-        if role == "store":
+        if not civic_style and role == "store":
             inset = polygon.buffer(-0.19, join_style="mitre")
             if inset.geom_type == "Polygon" and inset.area >= polygon.area * 0.75:
                 polygon = shop_footprints[feature["id"]] = inset
         frame, width, depth = oriented_frame(polygon)
         top = feature["sourceHeight"]
+        destination = destination_role(feature["name"] or "") if civic_style else None
+        if civic_style and feature["id"] not in details.office_roofs and (destination or feature["typeId"] in LIFT_TYPES):
+            target = polygon.representative_point()
+            transfers.append((target.x, target.y))
+        if civic_style and feature["typeId"] == 200501 and feature["name"] in ("便民驿站", "便民服务台"):
+            service_station(details, frame, width, depth, top, walls, feature["name"])
+        if fittings and role not in ("entrance", "stairs"):
+            fittings.add(details, feature, polygon, frame, width, depth)
+        if destination == "service" and feature["typeId"] == 200501:
+            # A contrasting counter edge is visible from the overhead navigation view.
+            band = polygon.difference(polygon.buffer(-0.09))
+            details.inlay("Champagne metal", band, top + 0.012)
         if role == "entrance" and width >= 1.2:
-            add_entrance(details, frame, width, feature["name"])
+            add_entrance(details, frame, width, feature["name"], civic=bool(civic_style))
             entrances.append((frame.x, frame.z))
             replacements.add(feature["id"])
         elif role == "stairs" and width >= 2.6 and depth >= 1:
             escalator = feature["typeId"] == 200003
-            if feature["id"] % 2:
+            if civic_style:
+                frame = uphill_frame(frame, width, walkways)
+            elif feature["id"] % 2:
                 frame = Frame(frame.x, frame.z, -frame.dx, -frame.dz)
             rise = add_stairs(details, frame, width, depth, top, escalator)
             label = feature["name"] or ("扶梯" if escalator else "楼梯")
@@ -394,8 +529,14 @@ def prepare_floor_details(floor, origin):
                 transfers.append((frame.x, frame.z))
             replacements.add(feature["id"])
         else:
-            add_roof_label(details, feature, polygon, frame, width, depth, screen_right)
-            if role == "store" and 1.75 <= top <= 10:
+            if not civic_style:
+                add_roof_label(details, feature, polygon, frame, width, depth, screen_right)
+            if civic_style == "civic-assembly" and feature["name"] and top > 0.2:
+                # A paired brass moulding follows the original roof, including its holes.
+                for inset in (0.09, 0.24):
+                    band = polygon.buffer(-inset).difference(polygon.buffer(-inset - 0.055))
+                    details.inlay("Roof edging", band, top + 0.012)
+            if not civic_style and role == "store" and 1.75 <= top <= 10:
                 outline = polygon.buffer(-0.18, join_style="mitre").difference(polygon.buffer(-0.30, join_style="mitre"))
                 details.inlay("Roof edging", outline, top + 0.012)
                 facade = storefront_frame(polygon, solids, walkways)
@@ -403,6 +544,32 @@ def prepare_floor_details(floor, origin):
                     add_storefront(details, *facade, top, feature["name"], lit=feature["id"] % 3 == 0)
     stairs = union_all([polygons[id(feature)] for feature in features if feature_role(feature) == "stairs"])
     route_obstacles = solids.union(stairs)
-    routes = circulation_routes(points, graph, entrances, transfers, slab, route_obstacles)
-    add_circulation(details, routes, slab, route_obstacles)
+    if fittings:
+        staff_zones = set(details.office_roofs) | fittings.workstations.window_areas
+        staff_areas = [polygons[id(f)] for f in features if f["kind"] == "model"
+                      and f["id"] in staff_zones and polygons[id(f)].area >= 2.0]
+        route_obstacles = union_all([route_obstacles, *staff_areas, *escalator_plans, *fittings.workstations.added_seats])
+    clearance = 0.48 if civic_style else 1.15
+    routes = circulation_routes(points, graph, entrances, transfers, slab, route_obstacles, clearance)
+    surfaces = [(polygons[id(feature)], feature["sourceHeight"]) for feature in features
+                if civic_style and feature["kind"] == "model" and 0 < feature["sourceHeight"] <= 0.85
+                and feature["id"] not in replacements]
+    if fittings:
+        occupied = union_all([route_obstacles, *(line.buffer(0.65) for line, _ in routes)])
+        staff_spaces = place_online_services(details, features, polygons, slab, occupied, surfaces, screen_right)
+        if staff_spaces:
+            occupied = union_all([occupied, *staff_spaces])
+            route_obstacles = union_all([route_obstacles, *staff_spaces])
+        sign_bases = fittings.signs.add_stands(details, occupied, surfaces)
+        occupied = union_all([occupied, *sign_bases])
+        # Keep generated visitors clear of the panels as well as the seat footprints.
+        route_obstacles = union_all([route_obstacles, *sign_bases])
+        seats = [polygons[id(feature)].representative_point() for feature in features if feature["typeId"] == 200503]
+        for feature in features:
+            if not any(label in (feature["name"] or "") for label in WAITING_NAMES):
+                continue
+            area = polygons[id(feature)]
+            if not any(area.covers(seat) for seat in seats):
+                fittings.waiting_seats(details, feature, area, occupied)
+    add_circulation(details, routes, slab, route_obstacles, surfaces)
     return details, replacements, shop_footprints

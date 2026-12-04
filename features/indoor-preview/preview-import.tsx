@@ -67,6 +67,14 @@ export function PreviewImport({ importing, onImporting, onImported, onAuthorize 
           </label>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <label className="flex items-center gap-2 text-sm font-medium">
+            模板组
+            <select name="family" defaultValue="mall" disabled={importing}
+              className="rounded-md border border-[#c6d5d0] bg-white px-2 py-1 text-sm">
+              <option value="mall">商场</option>
+              <option value="civic">政企</option>
+            </select>
+          </label>
           <Button type="submit" variant="outline" size="sm" className={formButton} disabled={!hydrated || importing}>
             {importing ? "正在转换…" : "导入并转换"}
           </Button>

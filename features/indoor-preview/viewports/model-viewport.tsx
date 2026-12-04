@@ -5,8 +5,8 @@ import { Canvas, useThree } from "@react-three/fiber";
 import { Component, Suspense, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import { Color, Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, OrthographicCamera, PerspectiveCamera, Vector3 } from "three";
 import type { MapFrame, PreviewFloor, PreviewSample, PreviewTemplate, Vector3Tuple, ViewCommand } from "../preview-data";
-import { EntranceBloom } from "./entrance-bloom";
-import { RouteLightMotion } from "./route-light-motion";
+import { ModelBloom } from "./model-bloom";
+import { FloorMotion } from "./floor-motion";
 import { TemplateLighting } from "./template-lighting";
 import { useViewportGestures } from "./use-viewport-gestures";
 import { pinClass, viewportClass, viewportStatusClass } from "./viewport-classes";
@@ -37,6 +37,7 @@ function FloorModel({ modelUrl, floor, template, onReady }: {
 }) {
   const { scene, animations } = useGLTF(modelUrl, false, false);
   const invalidate = useThree((state) => state.invalidate);
+  const gl = useThree((state) => state.gl);
   const materials = useMemo(() => template.materials.map((material) => {
     const color = new Color().fromArray(material.color);
     if (material.unlit) return new MeshBasicMaterial({ name: material.name, color, toneMapped: false });
@@ -57,6 +58,15 @@ function FloorModel({ modelUrl, floor, template, onReady }: {
 
   const { model, detailMaterials } = useMemo(() => {
     const selected = scene.getObjectByName(floor.name)?.clone();
+    // Cross-floor escalators have one physical run, visible from either landing.
+    if (selected) {
+      scene.traverse((part) => {
+        if (part.userData.adjacentEscalatorFloor !== floor.id) return;
+        const peer = part.clone();
+        peer.position.y += part.userData.adjacentFloorOffset;
+        selected.add(peer);
+      });
+    }
     const details = new Map<MeshStandardMaterial, MeshStandardMaterial>();
     selected?.traverse((node) => {
       if (node instanceof Mesh) {
@@ -73,29 +83,48 @@ function FloorModel({ modelUrl, floor, template, onReady }: {
           }
           return;
         }
+        // Civic previews load the selected template GLB with its baked roof finish.
+        if (node.userData.kind === "roof") return;
         const key = node.userData.kind === "extent" ? "extent" : String(node.userData.sourceTypeId);
         const index = template.fidIndexes?.[node.userData.sourceFid] ?? template.indexes[key] ?? template.indexes.other;
         node.material = materials[index];
       }
     });
     return { model: selected, detailMaterials: details };
-  }, [floor.name, materials, scene, template.detailEmissionStrengths, template.fidIndexes, template.indexes]);
+  }, [floor.id, floor.name, materials, scene, template.detailEmissionStrengths, template.fidIndexes, template.indexes]);
   useEffect(() => () => {
     for (const material of detailMaterials.values()) material.dispose();
   }, [detailMaterials]);
-  if (!model) throw new Error(`GLB 缺少 ${floor.name} 分组`);
-
   useLayoutEffect(() => {
+    if (template.id.startsWith("civic-")) {
+      const samples = Math.min(8, gl.capabilities.getMaxAnisotropy());
+      model?.traverse((node) => {
+        if (!(node instanceof Mesh) || !["culture wall", "party screen", "queue display"].includes(node.userData.role)) return;
+        const texture = node.material.map;
+        if (texture && samples > texture.anisotropy) {
+          texture.anisotropy = samples;
+          texture.needsUpdate = true;
+        }
+      });
+    }
     invalidate();
     onReady(`${floor.id}/${template.id}`);
-  }, [floor.id, invalidate, onReady, template.id]);
+  }, [floor.id, gl, invalidate, model, onReady, template.id]);
 
-  const routeClip = animations.find(({ name }) => name === `Route lights ${floor.name}`);
+  const floorClips = useMemo(() => {
+    // Each exported clip belongs to one floor or one shared escalator.
+    const targets = new Set<string>();
+    model?.traverse((node) => targets.add(node.name));
+    return animations.filter((clip) => clip.tracks.length > 0 && clip.tracks.every((track) =>
+      targets.has(track.name.slice(0, track.name.lastIndexOf("."))),
+    ));
+  }, [animations, model]);
+  if (!model) throw new Error(`GLB 缺少 ${floor.name} 分组`);
 
   return (
     <group position-y={-floor.elevation}>
       <primitive object={model} />
-      {routeClip && <RouteLightMotion model={model} clip={routeClip} />}
+      {!!floorClips.length && <FloorMotion model={model} clips={floorClips} />}
     </group>
   );
 }
@@ -181,19 +210,20 @@ export function ModelViewport({
     >
       <ModelErrorBoundary>
         <Canvas
+          flat={template.id === "civic-service" || template.id === "civic-party"}
           orthographic
           camera={{ near: 1, far: 2400, position: [0, 900, 0.001] }}
           frameloop="demand"
-          dpr={[1, 1.75]}
+          dpr={template.id === "civic-party" ? [1, 2] : [1, 1.75]}
           fallback={<p className={`${viewportStatusClass} z-10`} role="alert">当前浏览器无法启动 WebGL</p>}
         >
           <TemplateLighting template={template} floorId={floor.id} />
           <MirroredCamera frame={frame} bounds={floor.bounds} />
           {!frame && <OrbitControls target={orbitTarget} enableDamping={false} zoomToCursor minPolarAngle={0.02} maxPolarAngle={1.28}
             minZoom={0.45} maxZoom={12} />}
-          {template.entranceBloom && <EntranceBloom />}
+          {(template.bloom || template.entranceBloom) && <ModelBloom {...template.bloom} fullResolution={template.id === "civic-party"} />}
           <Suspense fallback={null}>
-            <FloorModel modelUrl={`${assets}/${sample.model}`} floor={floor} template={template} onReady={onReady} />
+            <FloorModel modelUrl={`${assets}/${sample.family === "civic" ? template.file : sample.model}`} floor={floor} template={template} onReady={onReady} />
             {anchor && (
               <Html position={[anchor.point[0] - sample.origin[0], anchor.height, sample.origin[1] - anchor.point[1]]}
                 pointerEvents="none" zIndexRange={[5, 5]}>

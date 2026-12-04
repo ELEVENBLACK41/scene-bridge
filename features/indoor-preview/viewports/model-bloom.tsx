@@ -6,7 +6,9 @@ import { OutputPass } from "three/addons/postprocessing/OutputPass.js";
 import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 
-export function EntranceBloom() {
+type BloomProps = { strength?: number; radius?: number; threshold?: number; fullResolution?: boolean };
+
+export function ModelBloom({ strength = 0.85, radius = 0.43, threshold = 1.28, fullResolution }: BloomProps) {
   const get = useThree((state) => state.get);
   const { width, height } = useThree((state) => state.size);
   const dpr = useThree((state) => state.viewport.dpr);
@@ -21,7 +23,7 @@ export function EntranceBloom() {
       composer.renderTarget1.samples = composer.renderTarget2.samples = Math.min(2, samples[0]);
     }
     const scenePass = new RenderPass(scene, camera);
-    const bloom = new UnrealBloomPass(new Vector2(1, 1), 0.85, 0.43, 1.28);
+    const bloom = new UnrealBloomPass(new Vector2(1, 1), strength, radius, threshold);
     const output = new OutputPass();
     composer.addPass(scenePass);
     composer.addPass(bloom);
@@ -34,14 +36,14 @@ export function EntranceBloom() {
       output.dispose();
       composer.dispose();
     };
-  }, [get]);
+  }, [get, strength, radius, threshold]);
 
   useLayoutEffect(() => {
     const composer = passesRef.current?.composer;
     if (!composer) return;
-    composer.setPixelRatio(Math.min(dpr, 1.35));
+    composer.setPixelRatio(fullResolution ? dpr : Math.min(dpr, 1.35));
     composer.setSize(width, height);
-  }, [dpr, height, width]);
+  }, [dpr, height, width, strength, radius, threshold, fullResolution]);
 
   useFrame(({ camera, gl, scene }, delta) => {
     const passes = passesRef.current;

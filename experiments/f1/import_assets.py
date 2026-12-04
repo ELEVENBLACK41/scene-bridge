@@ -137,7 +137,8 @@ def read_theme_upload(path, original_name):
         theme = parse_theme(source)
         assets = {}
 
-    missing = sorted(set(theme_references(theme)) - assets.keys())
+    missing = sorted(ref for ref in set(theme_references(theme)) - assets.keys()
+                     if PurePosixPath(ref).suffix.lower() not in {".fmi", ".glb"})
     if missing:
         raise ValueError(f"主题缺少配套资源：{', '.join(missing[:3])}。请选择包含图片和模型的主题 ZIP。")
     theme_id = name.stem if re.fullmatch(r"[A-Za-z0-9_-]+", name.stem) else "local-theme"

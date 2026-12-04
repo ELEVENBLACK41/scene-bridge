@@ -22,6 +22,7 @@ export type PreviewFloor = {
 };
 
 export type PreviewSample = {
+  family?: "mall" | "civic";
   mapId: string;
   themeId: string;
   defaultFloorId: number;
@@ -61,6 +62,7 @@ export type PreviewTemplate = {
   };
   detailEmissionStrengths?: Record<string, number>;
   entranceBloom?: boolean;
+  bloom?: { strength: number; radius: number; threshold: number };
 };
 
 export type MapFrame = {

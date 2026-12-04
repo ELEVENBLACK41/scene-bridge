@@ -48,7 +48,14 @@ def floor_glb(document, binary, root):
         index = pending.pop()
         node_ids.append(index)
         pending.extend(reversed(source_nodes[index].get("children", [])))
-    nodes, node_map = subset(source_nodes, node_ids)
+    floor_id = source_nodes[root]["extras"]["floorId"]
+    adjacent = [i for i, node in enumerate(source_nodes)
+                if node.get("extras", {}).get("adjacentEscalatorFloor") == floor_id]
+    nodes, node_map = subset(source_nodes, [*node_ids, *adjacent])
+    nodes[0]["children"].extend(adjacent)
+    for i in adjacent:
+        part = nodes[node_map[i]]
+        set_elevation(part, part["extras"]["adjacentFloorOffset"])
     meshes, mesh_map = subset(document["meshes"], (node["mesh"] for node in nodes if "mesh" in node))
     primitives = [primitive for mesh in meshes for primitive in mesh["primitives"]]
     materials, material_map = subset(document["materials"], (p["material"] for p in primitives if "material" in p))
@@ -57,6 +64,7 @@ def floor_glb(document, binary, root):
     textures, texture_map = subset(document.get("textures", []), (texture["index"] for texture in color_textures))
     images, image_map = subset(document.get("images", []), (texture["source"] for texture in textures))
     accessor_ids = [index for p in primitives for index in p["attributes"].values()]
+    accessor_ids.extend(index for p in primitives for target in p.get("targets", []) for index in target.values())
     accessor_ids += [p["indices"] for p in primitives if "indices" in p]
     animations = [copy.deepcopy(animation) for animation in document.get("animations", [])
                   if all(channel["target"]["node"] in node_map for channel in animation["channels"])]
@@ -81,6 +89,9 @@ def floor_glb(document, binary, root):
         texture["source"] = image_map[texture["source"]]
     for primitive in primitives:
         primitive["attributes"] = {kind: accessor_map[i] for kind, i in primitive["attributes"].items()}
+        for target in primitive.get("targets", []):
+            for kind, i in target.items():
+                target[kind] = accessor_map[i]
         if "indices" in primitive:
             primitive["indices"] = accessor_map[primitive["indices"]]
         if "material" in primitive:

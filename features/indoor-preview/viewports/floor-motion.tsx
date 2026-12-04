@@ -2,13 +2,13 @@ import { useThree } from "@react-three/fiber";
 import { useEffect } from "react";
 import { AnimationMixer, type AnimationClip, type Object3D } from "three";
 
-export function RouteLightMotion({ model, clip }: { model: Object3D; clip: AnimationClip }) {
+export function FloorMotion({ model, clips }: { model: Object3D; clips: AnimationClip[] }) {
   const invalidate = useThree((state) => state.invalidate);
 
   useEffect(() => {
     const preference = window.matchMedia("(prefers-reduced-motion: reduce)");
     const mixer = new AnimationMixer(model);
-    const action = mixer.clipAction(clip).play();
+    for (const clip of clips) mixer.clipAction(clip).play();
     let timer: number | undefined;
 
     function syncPlayback() {
@@ -30,10 +30,10 @@ export function RouteLightMotion({ model, clip }: { model: Object3D; clip: Anima
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", syncPlayback);
       preference.removeEventListener("change", syncPlayback);
-      action.stop();
+      mixer.stopAllAction();
       mixer.uncacheRoot(model);
     };
-  }, [clip, invalidate, model]);
+  }, [clips, invalidate, model]);
 
   return null;
 }

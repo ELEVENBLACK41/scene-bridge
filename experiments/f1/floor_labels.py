@@ -51,7 +51,7 @@ def lettering_size(text, font_size):
     return width * scale, height * scale
 
 
-def write_labels(scene, floor_name, labels):
+def write_labels(scene, floor_name, labels, civic=False):
     batch = COLUMNS * ROWS
     for start in range(0, len(labels), batch):
         items = labels[start:start + batch]
@@ -59,12 +59,12 @@ def write_labels(scene, floor_name, labels):
         image = Image.new("RGBA", (COLUMNS * CELL_WIDTH, rows * CELL_HEIGHT))
         draw = ImageDraw.Draw(image)
         vertices, faces, uv = [], [], []
-        for index, (text, corners, light_text) in enumerate(items):
+        for index, (text, corners, ink) in enumerate(items):
             x = index % COLUMNS * CELL_WIDTH
             y = index // COLUMNS * CELL_HEIGHT
             font, (ink_x, ink_y, _, _), (width, height) = lettering_layout(text)
             draw.text((x + PADDING - ink_x, y + PADDING - ink_y), text, font=font,
-                      fill="#f7ead8" if light_text else "#51453b")
+                      fill=ink, stroke_fill=ink, stroke_width=1 if civic and font.size >= 24 else 0)
             left, right = x / image.width, (x + width) / image.width
             top, bottom = 1 - y / image.height, 1 - (y + height) / image.height
             base = len(vertices)
